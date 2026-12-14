@@ -1,0 +1,2167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Aether Scramjet Host</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #0b0e14;
+      color: #e6edf3;
+      font-family: system-ui, -apple-system, sans-serif;
+    }
+    #tabs-stage {
+      position: relative;
+      width: 100%;
+      height: 100%;
+    }
+    .sj-tab-frame {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      border: 0;
+      background: #ffffff;
+      visibility: hidden;
+      pointer-events: none;
+      z-index: 0;
+    }
+    .sj-tab-frame.active {
+      visibility: visible;
+      pointer-events: auto;
+      z-index: 2;
+    }
+    .sj-tab-frame.inspected {
+      visibility: visible;
+      pointer-events: auto;
+      z-index: 5;
+    }
+    #status-overlay {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #0b0e14;
+      color: #9fb0c7;
+      font-size: 13px;
+      gap: 10px;
+      z-index: 10;
+      transition: opacity 0.25s ease;
+    }
+    #status-overlay.hidden {
+      opacity: 0;
+      pointer-events: none;
+    }
+    .spinner {
+      width: 16px;
+      height: 16px;
+      border: 2px solid rgba(124, 92, 255, 0.25);
+      border-top-color: #7c5cff;
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+  </style>
+</head>
+<body>
+  <div id="status-overlay">
+    <div class="spinner"></div>
+    <span id="status-text">Booting Scramjet + Epoxy/Wisp transport...</span>
+  </div>
+  <div id="tabs-stage"></div>
+
+  <script src="/scram/scramjet.js"></script>
+  <script src="/controller/controller.api.js"></script>
+  <script type="module">
+    import EpoxyTransport from "/epoxy/index.mjs";
+
+    const statusOverlay = document.getElementById("status-overlay");
+    const statusText = document.getElementById("status-text");
+    const tabsStage = document.getElementById("tabs-stage");
+
+    const post = (msg) => {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ __aetherHost: true, ...msg }, "*");
+      }
+    };
+
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    let swRef = null;
+    let mainController = null;
+    let anonController = null;
+    let transport = null;
+    let ready = false;
+
+    // Isolated Scramjet controllers for "secure" and "temporary" chats
+    // scopeKey -> { controller, mode, memStorage: Map }
+    const scopedControllers = new Map();
+
+    const tabs = new Map(); // tabId -> { id, iframe, frame, url, title, loading, anon, scopeKey, timer }
+    let activeTabId = null;
+
+    let ddgFrameObj = null;
+    const providerTabs = new Map(); // `${chatId}::${providerKey}` -> tabObj
+    let inspectedKey = null;
+
+    const BASE_CONFIG = {
+      scramjetPath: "/scram/scramjet.js",
+      injectPath: "/controller/controller.inject.js",
+      wasmPath: "/scram/scramjet.wasm",
+      virtualWasmPath: "scramjet.wasm.js",
+    };
+
+    const TELEMETRY_BLOCKLIST = [
+      "aplus.qwen.ai",
+      "play.google.com/log",
+      "www.google.com/gen_204",
+      "ep1.adtrafficquality.google",
+      "ogads-pa.clients6.google.com",
+      "chat.inceptionlabs.ai/dd9e8e4e32553c6e/vitals",
+      "doubleclick.net",
+      "google-analytics.com",
+    ];
+
+    class AnonShieldPlugin extends $scramjetController.ManagedPlugin {
+      constructor() {
+        super("anon-shield", []);
+      }
+      install(frame) {
+        super.install(frame);
+        const { Tap, ScramjetHeaders } = $scramjet;
+        Tap.tap(
+          frame.hooks.fetch.intercept,
+          (ctx, props) => {
+            const href = ctx.parsed?.url?.href || "";
+            if (TELEMETRY_BLOCKLIST.some((d) => href.includes(d))) {
+              props.response = {
+                body: null,
+                headers: new ScramjetHeaders(),
+                status: 204,
+                statusText: "No Content",
+              };
+            }
+          },
+          this
+        );
+        Tap.tap(
+          frame.hooks.fetch.request,
+          (ctx, props) => {
+            if (props.init?.headers) {
+              const filtered = [];
+              for (const [k, v] of props.init.headers) {
+                const lk = String(k).toLowerCase();
+                if (lk === "x-client-data" || lk === "x-goog-visitor-id") continue;
+                filtered.push([k, v]);
+              }
+              props.init.headers = filtered;
+            }
+          },
+          this
+        );
+      }
+    }
+
+    async function ensureSwController(reg) {
+      await navigator.serviceWorker.ready;
+      let sw = reg.active || navigator.serviceWorker.controller;
+      if (sw && sw.state !== "activated") {
+        await new Promise((resolve) => {
+          const onState = () => {
+            if (sw.state === "activated") {
+              sw.removeEventListener("statechange", onState);
+              resolve();
+            }
+          };
+          sw.addEventListener("statechange", onState);
+          setTimeout(resolve, 2500);
+        });
+      }
+      if (!navigator.serviceWorker.controller) {
+        await new Promise((resolve) => {
+          const onCtrl = () => {
+            navigator.serviceWorker.removeEventListener("controllerchange", onCtrl);
+            resolve();
+          };
+          navigator.serviceWorker.addEventListener("controllerchange", onCtrl);
+          setTimeout(resolve, 1500);
+        });
+      }
+      return reg.active || navigator.serviceWorker.controller || reg.waiting || reg.installing;
+    }
+
+    async function bootScramjet() {
+      try {
+        statusText.textContent = "Registering Scramjet Service Worker...";
+        const reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+        swRef = await ensureSwController(reg);
+        if (!swRef) throw new Error("ServiceWorker failed to activate");
+
+        const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+        const wispUrl = `${wsProto}//${location.host}/wisp/`;
+
+        statusText.textContent = `Connecting Epoxy over Wisp (${wispUrl})...`;
+        transport = new EpoxyTransport({ wisp: wispUrl });
+        await transport.init();
+
+        statusText.textContent = "Initializing Scramjet Controllers...";
+        mainController = new $scramjetController.Controller({
+          serviceworker: swRef,
+          transport,
+          config: { ...BASE_CONFIG, prefix: "/~/sj/" },
+        });
+        const ctrlReady = await Promise.race([
+          mainController.wait().then(() => true),
+          sleep(4500).then(() => false),
+        ]);
+        if (!ctrlReady) {
+          if (!sessionStorage.getItem("aether_sw_reloaded")) {
+            sessionStorage.setItem("aether_sw_reloaded", "1");
+            location.reload();
+            return;
+          }
+        }
+        sessionStorage.removeItem("aether_sw_reloaded");
+
+        anonController = new $scramjetController.Controller({
+          serviceworker: swRef,
+          transport,
+          config: { ...BASE_CONFIG, prefix: "/~/anon/" },
+        });
+        await anonController.wait();
+        anonController.persistCookies = async () => {};
+        anonController.cookieJar.clear();
+
+        ready = true;
+        statusOverlay.classList.add("hidden");
+        post({ type: "host:ready", origin: location.origin, wispUrl });
+        while (pendingCmds.length > 0) {
+          dispatchCommand(pendingCmds.shift());
+        }
+      } catch (err) {
+        console.error("[ScramjetHost] Boot failed:", err);
+        statusText.textContent = `Proxy boot error: ${err.message}`;
+        post({ type: "host:error", error: err.message });
+      }
+    }
+
+    /* ============================================================
+       SCOPED STORAGE CONTROLLERS (NORMAL / SECURE / TEMPORARY)
+       Secure & Temporary chats get isolated CookieJars + localStorage/sessionStorage
+       without ever touching mainController or logged-in chat providers!
+       ============================================================ */
+    async function getControllerForScope(scopeKey, privacyMode = "normal") {
+      if (!scopeKey || privacyMode === "normal") {
+        return { controller: mainController, memStorage: null };
+      }
+      if (scopedControllers.has(scopeKey)) {
+        return scopedControllers.get(scopeKey);
+      }
+      const safeTag = scopeKey.replace(/[^a-zA-Z0-9_-]/g, "").slice(-12);
+      const prefix = privacyMode === "temporary" ? `/~/tmp-${safeTag}/` : `/~/sec-${safeTag}/`;
+      const ctrl = new $scramjetController.Controller({
+        serviceworker: swRef,
+        transport,
+        config: { ...BASE_CONFIG, prefix },
+      });
+      await ctrl.wait();
+      ctrl.persistCookies = async () => {};
+      ctrl.cookieJar.clear();
+
+      // For secure chats, restore isolated cookies from separate localStorage key if present
+      if (privacyMode === "secure") {
+        try {
+          const saved = localStorage.getItem(`aether_sec_cookies_${scopeKey}`);
+          if (saved) ctrl.cookieJar.load(saved);
+          ctrl.persistCookies = async () => {
+            try {
+              localStorage.setItem(`aether_sec_cookies_${scopeKey}`, ctrl.cookieJar.dump());
+            } catch {}
+          };
+        } catch {}
+      }
+
+      const entry = {
+        controller: ctrl,
+        mode: privacyMode,
+        memStorage: new Map(), // in-memory Storage backing for temporary chats
+      };
+      scopedControllers.set(scopeKey, entry);
+      return entry;
+    }
+
+    function applyIsolatedWindowStorage(iframe, scopeKey, privacyMode, memMap) {
+      if (!scopeKey || privacyMode === "normal") return;
+      try {
+        const win = iframe.contentWindow;
+        if (!win || win.__aetherStorageIsolated) return;
+        win.__aetherStorageIsolated = true;
+
+        const makeIsolatedStorage = (kind) => {
+          const prefix = `__aether_${privacyMode}_${scopeKey}_${kind}__`;
+          const backing = memMap || window.localStorage;
+          const isMem = Boolean(memMap);
+          return {
+            get length() {
+              if (isMem) return [...backing.keys()].filter((k) => k.startsWith(prefix)).length;
+              let c = 0;
+              for (let i = 0; i < backing.length; i++) if (backing.key(i)?.startsWith(prefix)) c++;
+              return c;
+            },
+            clear() {
+              if (isMem) {
+                for (const k of [...backing.keys()]) if (k.startsWith(prefix)) backing.delete(k);
+              } else {
+                for (let i = backing.length - 1; i >= 0; i--) {
+                  const k = backing.key(i);
+                  if (k?.startsWith(prefix)) backing.removeItem(k);
+                }
+              }
+            },
+            getItem(k) {
+              return isMem ? (backing.get(prefix + k) ?? null) : backing.getItem(prefix + k);
+            },
+            setItem(k, v) {
+              if (isMem) backing.set(prefix + k, String(v));
+              else backing.setItem(prefix + k, String(v));
+            },
+            removeItem(k) {
+              if (isMem) backing.delete(prefix + k);
+              else backing.removeItem(prefix + k);
+            },
+            key(idx) {
+              const keys = isMem
+                ? [...backing.keys()].filter((k) => k.startsWith(prefix))
+                : Object.keys(backing).filter((k) => k.startsWith(prefix));
+              return keys[idx] ? keys[idx].slice(prefix.length) : null;
+            },
+          };
+        };
+
+        try {
+          Object.defineProperty(win, "localStorage", { value: makeIsolatedStorage("ls"), configurable: true });
+          Object.defineProperty(win, "sessionStorage", { value: makeIsolatedStorage("ss"), configurable: true });
+        } catch {}
+      } catch {}
+    }
+
+    function clearScopedStorage({ scopeKey }) {
+      if (!scopeKey) return;
+      // Unload any tabs belonging to this scopeKey
+      for (const [id, tab] of tabs) {
+        if (tab.scopeKey === scopeKey) closeTab({ tabId: id });
+      }
+      const entry = scopedControllers.get(scopeKey);
+      if (entry) {
+        entry.controller.cookieJar.clear();
+        entry.memStorage?.clear();
+        scopedControllers.delete(scopeKey);
+      }
+      try {
+        localStorage.removeItem(`aether_sec_cookies_${scopeKey}`);
+        const prefix = `__aether_`;
+        for (let i = localStorage.length - 1; i >= 0; i--) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith(prefix) && k.includes(`_${scopeKey}_`)) {
+            localStorage.removeItem(k);
+          }
+        }
+      } catch {}
+    }
+
+    /* ============================================================
+       BROWSER TABS & LINKED CHAT TAB UNLOAD / RELOAD
+       ============================================================ */
+    function readUnrewrittenUrl(iframe, frame) {
+      try {
+        const raw = iframe.contentWindow?.location?.href;
+        if (!raw || raw === "about:blank") return null;
+        if ($scramjet?.unrewriteUrl) {
+          return $scramjet.unrewriteUrl(raw, frame.context);
+        }
+        const idx = raw.indexOf(frame.prefix);
+        if (idx !== -1) {
+          return decodeURIComponent(raw.slice(idx + frame.prefix.length));
+        }
+        return raw;
+      } catch {
+        return null;
+      }
+    }
+
+    function readTabMeta(tab) {
+      let title = tab.title || "";
+      let url = tab.url || "";
+      try {
+        const doc = tab.iframe.contentDocument;
+        if (doc && doc.title) title = doc.title;
+      } catch {}
+      const realUrl = readUnrewrittenUrl(tab.iframe, tab.frame);
+      if (realUrl && realUrl.startsWith("http")) url = realUrl;
+      return { title, url };
+    }
+
+    async function createBrowserTab({ tabId, url, activate = true, anon = false, scopeKey = null, privacyMode = "normal" }) {
+      if (!ready) return;
+      if (tabs.has(tabId)) {
+        const existing = tabs.get(tabId);
+        if (url && url !== existing.url) navigateTab({ tabId, url });
+        if (activate) activateTab({ tabId });
+        return;
+      }
+
+      const iframe = document.createElement("iframe");
+      iframe.className = "sj-tab-frame";
+      iframe.setAttribute("allow", "clipboard-read; clipboard-write");
+      tabsStage.appendChild(iframe);
+
+      let ctrl = mainController;
+      let memStorage = null;
+      if (anon) {
+        ctrl = anonController;
+      } else if (scopeKey && privacyMode !== "normal") {
+        const scoped = await getControllerForScope(scopeKey, privacyMode);
+        ctrl = scoped.controller;
+        memStorage = scoped.mode === "temporary" ? scoped.memStorage : null;
+      }
+
+      const plugins = anon ? [new AnonShieldPlugin()] : [];
+      const frame = ctrl.createFrame(iframe, { plugins });
+
+      const tab = {
+        id: tabId,
+        iframe,
+        frame,
+        url: url || "about:blank",
+        title: url || "New Tab",
+        loading: Boolean(url && url !== "about:blank"),
+        anon,
+        scopeKey,
+        privacyMode,
+      };
+      tabs.set(tabId, tab);
+
+      iframe.addEventListener("load", () => {
+        tab.loading = false;
+        if (scopeKey && privacyMode !== "normal") {
+          applyIsolatedWindowStorage(iframe, scopeKey, privacyMode, memStorage);
+        }
+        const meta = readTabMeta(tab);
+        tab.url = meta.url;
+        tab.title = meta.title || meta.url;
+        post({ type: "tab:updated", tabId, url: tab.url, title: tab.title, loading: false });
+      });
+
+      tab.timer = setInterval(() => {
+        if (!tabs.has(tabId)) return;
+        const meta = readTabMeta(tab);
+        if (meta.url !== tab.url || (meta.title && meta.title !== tab.title)) {
+          tab.url = meta.url;
+          tab.title = meta.title || meta.url;
+          post({ type: "tab:updated", tabId, url: tab.url, title: tab.title, loading: tab.loading });
+        }
+      }, 900);
+
+      if (activate) activateTab({ tabId });
+      if (url && url !== "about:blank") {
+        navigateTab({ tabId, url });
+      }
+    }
+
+    function activateTab({ tabId }) {
+      if (inspectedKey) {
+        const pt = providerTabs.get(inspectedKey);
+        pt?.iframe.classList.remove("inspected");
+        inspectedKey = null;
+        post({ type: "provider:inspect-changed", inspecting: false });
+      }
+      activeTabId = tabId;
+      for (const [id, tab] of tabs) {
+        tab.iframe.classList.toggle("active", id === tabId);
+      }
+      if (tabs.has(tabId)) {
+        statusOverlay.classList.add("hidden");
+      }
+    }
+
+    function navigateTab({ tabId, url }) {
+      const tab = tabs.get(tabId);
+      if (!tab) return;
+      tab.loading = true;
+      tab.url = url;
+      post({ type: "tab:updated", tabId, url, title: tab.title, loading: true });
+      try {
+        tab.frame.go(url);
+      } catch (err) {
+        tab.loading = false;
+        post({ type: "host:error", error: `Navigation error: ${err.message}` });
+      }
+    }
+
+    function closeTab({ tabId }) {
+      const tab = tabs.get(tabId);
+      if (!tab) return;
+      clearInterval(tab.timer);
+      tab.iframe.remove();
+      tabs.delete(tabId);
+      if (activeTabId === tabId) activeTabId = null;
+    }
+
+    function unloadTabsForSwitch() {
+      for (const id of [...tabs.keys()]) {
+        closeTab({ tabId: id });
+      }
+    }
+
+    /* ============================================================
+       CRASH-SAFE SELECTOR ENGINE & BYO ELEMENT PICKER
+       ============================================================ */
+    function cssEscapeSafe(val) {
+      if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+        return CSS.escape(val);
+      }
+      return String(val).replace(/[^a-zA-Z0-9_-]/g, "\\$&");
+    }
+
+    function safeQuery(doc, sel) {
+      if (!doc || !sel || typeof sel !== "string") return null;
+      try {
+        return doc.querySelector(sel);
+      } catch {
+        return null;
+      }
+    }
+
+    function safeQueryAll(doc, sel) {
+      if (!doc || !sel || typeof sel !== "string") return [];
+      try {
+        return [...doc.querySelectorAll(sel)];
+      } catch {
+        return [];
+      }
+    }
+
+    function computeUniqueSelector(el) {
+      try {
+        if (!el || el.nodeType !== 1) return "";
+        const doc = el.ownerDocument;
+        if (el === doc?.documentElement || el === doc?.body) return el.tagName.toLowerCase();
+
+        if (el.id && /^[A-Za-z_][\w-]*$/.test(el.id)) {
+          const idSel = `#${cssEscapeSafe(el.id)}`;
+          if (safeQueryAll(doc, idSel).length >= 1) return idSel;
+        }
+        const attrs = ["data-testid", "data-id", "name", "aria-label", "placeholder", "role"];
+        for (const attr of attrs) {
+          const v = el.getAttribute?.(attr);
+          if (v && v.length < 80) {
+            const sel = `${el.tagName.toLowerCase()}[${attr}="${cssEscapeSafe(v)}"]`;
+            if (safeQueryAll(doc, sel).length === 1) return sel;
+          }
+        }
+        const parts = [];
+        let cur = el;
+        while (cur && cur.nodeType === 1 && cur.tagName !== "BODY" && cur.tagName !== "HTML") {
+          let part = cur.tagName.toLowerCase();
+          if (cur.id && /^[A-Za-z_][\w-]*$/.test(cur.id)) {
+            parts.unshift(`#${cssEscapeSafe(cur.id)}`);
+            break;
+          }
+          const parent = cur.parentElement;
+          if (parent) {
+            const siblings = [...parent.children].filter((c) => c.tagName === cur.tagName);
+            if (siblings.length > 1) {
+              part += `:nth-of-type(${siblings.indexOf(cur) + 1})`;
+            }
+          }
+          parts.unshift(part);
+          cur = parent;
+          if (parts.length >= 5) break;
+        }
+        const finalSel = parts.join(" > ");
+        if (finalSel && safeQueryAll(doc, finalSel).length >= 1) return finalSel;
+        return el.tagName.toLowerCase();
+      } catch {
+        return el?.tagName?.toLowerCase() || "";
+      }
+    }
+
+    let activePickerCleanup = null;
+
+    function startElementPicker({ tabId, role }) {
+      if (activePickerCleanup) {
+        try { activePickerCleanup(); } catch {}
+        activePickerCleanup = null;
+      }
+      const tab = tabs.get(tabId);
+      if (!tab) {
+        post({ type: "byo:picker-error", error: "Active Scramjet tab not found" });
+        return;
+      }
+      let doc;
+      try {
+        doc = tab.iframe.contentDocument;
+      } catch {
+        doc = null;
+      }
+      if (!doc || !doc.body) {
+        post({ type: "byo:picker-error", error: "Page is still loading or inaccessible" });
+        return;
+      }
+
+      const colors = {
+        input: { border: "#38bdf8", bg: "rgba(56, 189, 248, 0.14)" },
+        output: { border: "#a855f7", bg: "rgba(168, 85, 247, 0.14)" },
+        send: { border: "#22c55e", bg: "rgba(34, 197, 94, 0.14)" },
+        newChat: { border: "#f59e0b", bg: "rgba(245, 158, 11, 0.14)" },
+      }[role] || { border: "#38bdf8", bg: "rgba(56, 189, 248, 0.14)" };
+
+      const box = doc.createElement("div");
+      box.setAttribute("data-aether-picker", "box");
+      Object.assign(box.style, {
+        position: "fixed",
+        pointerEvents: "none",
+        zIndex: "2147483647",
+        border: `2px solid ${colors.border}`,
+        background: colors.bg,
+        borderRadius: "6px",
+        transition: "all 0.06s ease",
+        display: "none",
+      });
+
+      const label = doc.createElement("div");
+      label.setAttribute("data-aether-picker", "label");
+      Object.assign(label.style, {
+        position: "fixed",
+        pointerEvents: "none",
+        zIndex: "2147483647",
+        background: "#0f172a",
+        color: "#f8fafc",
+        border: "1px solid rgba(255,255,255,0.2)",
+        padding: "4px 8px",
+        borderRadius: "6px",
+        fontSize: "11px",
+        fontFamily: "monospace",
+        boxShadow: "0 4px 14px rgba(0,0,0,0.5)",
+        display: "none",
+      });
+
+      doc.body.appendChild(box);
+      doc.body.appendChild(label);
+
+      const pickTargetAt = (x, y) => {
+        try {
+          let el = doc.elementFromPoint(x, y);
+          if (!el || el.nodeType !== 1 || el.getAttribute?.("data-aether-picker")) return null;
+          // For input role, prefer an editable descendant/ancestor if user hovered inner placeholder span
+          if (role === "input" && el.tagName !== "TEXTAREA" && el.tagName !== "INPUT" && !el.isContentEditable) {
+            const inner = el.querySelector?.("textarea, input, [contenteditable='true']");
+            const outer = el.closest?.("[contenteditable='true'], textarea, input");
+            if (outer) el = outer;
+            else if (inner) el = inner;
+          }
+          if (role === "send" || role === "newChat") {
+            const btn = el.closest?.("button, a, [role='button']");
+            if (btn) el = btn;
+          }
+          return el;
+        } catch {
+          return null;
+        }
+      };
+
+      const onMove = (e) => {
+        const el = pickTargetAt(e.clientX, e.clientY);
+        if (!el) return;
+        try {
+          const r = el.getBoundingClientRect();
+          if (!r || r.width < 1 || r.height < 1) return;
+          box.style.display = "block";
+          box.style.left = `${r.left}px`;
+          box.style.top = `${r.top}px`;
+          box.style.width = `${r.width}px`;
+          box.style.height = `${r.height}px`;
+          label.style.display = "block";
+          label.style.left = `${Math.max(8, Math.min((doc.documentElement?.clientWidth || 800) - 260, r.left))}px`;
+          label.style.top = `${Math.max(8, r.top - 28)}px`;
+          label.textContent = `[${role.toUpperCase()}] ${computeUniqueSelector(el).slice(0, 48)}`;
+        } catch {}
+      };
+
+      const onClick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        const el = pickTargetAt(e.clientX, e.clientY);
+        const selector = el ? computeUniqueSelector(el) : "";
+        let sampleText = "";
+        try {
+          sampleText = (el?.textContent || el?.value || el?.placeholder || "").trim().slice(0, 140);
+        } catch {}
+        const currentUrl = readUnrewrittenUrl(tab.iframe, tab.frame) || tab.url;
+        cleanup();
+        if (!selector) {
+          post({ type: "byo:picker-error", error: "Could not compute a valid CSS selector for that element." });
+          return;
+        }
+        post({
+          type: "byo:picked",
+          role,
+          selector,
+          sampleText,
+          tagName: el?.tagName?.toLowerCase() || "unknown",
+          url: currentUrl,
+        });
+      };
+
+      const onKey = (e) => {
+        if (e.key === "Escape") {
+          cleanup();
+          post({ type: "byo:picker-cancelled", role });
+        }
+      };
+
+      function cleanup() {
+        try {
+          doc.removeEventListener("mousemove", onMove, true);
+          doc.removeEventListener("click", onClick, true);
+          doc.removeEventListener("keydown", onKey, true);
+          box.remove();
+          label.remove();
+        } catch {}
+        activePickerCleanup = null;
+      }
+
+      activePickerCleanup = cleanup;
+      doc.addEventListener("mousemove", onMove, true);
+      doc.addEventListener("click", onClick, true);
+      doc.addEventListener("keydown", onKey, true);
+    }
+
+    /* ============================================================
+       HIDDEN HEADLESS DUCKDUCKGO SEARCH
+       ============================================================ */
+    async function ensureDdgFrame() {
+      if (ddgFrameObj) return ddgFrameObj;
+      const iframe = document.createElement("iframe");
+      iframe.className = "sj-tab-frame";
+      iframe.setAttribute("data-ddg-hidden", "1");
+      tabsStage.appendChild(iframe);
+      const frame = anonController.createFrame(iframe, { plugins: [new AnonShieldPlugin()] });
+      ddgFrameObj = { iframe, frame, loaded: false };
+      return ddgFrameObj;
+    }
+
+    async function runHeadlessDdgSearch({ requestId, query }) {
+      try {
+        post({ type: "ddg:status", requestId, status: "searching", query });
+        const ddg = await ensureDdgFrame();
+        const searchUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
+        await navigateAndWait(ddg, searchUrl, 15000);
+        await sleep(300);
+
+        const doc = ddg.iframe.contentDocument;
+        const results = [];
+        if (doc) {
+          const cards = doc.querySelectorAll(".result, .web-result");
+          for (const card of cards) {
+            if (card.classList.contains("result--ad")) continue;
+            const a = card.querySelector(".result__a, a.result__url");
+            const snip = card.querySelector(".result__snippet");
+            if (!a) continue;
+            let href = a.getAttribute("href") || a.href || "";
+            try {
+              const u = new URL(href, "https://html.duckduckgo.com");
+              if (u.searchParams.get("uddg")) href = u.searchParams.get("uddg");
+              else if ($scramjet?.unrewriteUrl && href.includes(ddg.frame.prefix)) {
+                href = $scramjet.unrewriteUrl(href, ddg.frame.context);
+              }
+            } catch {}
+            const title = (a.textContent || "").trim();
+            const snippet = (snip?.textContent || "").trim();
+            if (title && href && !href.startsWith("javascript:")) {
+              results.push({ title, url: href, snippet });
+            }
+            if (results.length >= 8) break;
+          }
+        }
+        post({ type: "ddg:results", requestId, query, results });
+      } catch (err) {
+        post({ type: "ddg:results", requestId, query, results: [], error: err.message });
+      }
+    }
+
+    /* ============================================================
+       CRASH-SAFE INPUT SETTERS & AUTH CHECKS
+       ============================================================ */
+    function setNativeInputValue(doc, el, text) {
+      if (!doc || !el) return;
+      const win = doc.defaultView || window;
+      try { el.focus(); } catch {}
+      if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
+        try {
+          const proto = el.tagName === "TEXTAREA"
+            ? win.HTMLTextAreaElement?.prototype
+            : win.HTMLInputElement?.prototype;
+          const setter = proto ? Object.getOwnPropertyDescriptor(proto, "value")?.set : null;
+          if (setter) setter.call(el, text);
+          else el.value = text;
+        } catch {
+          el.value = text;
+        }
+        try {
+          el.dispatchEvent(new win.Event("input", { bubbles: true }));
+          el.dispatchEvent(new win.Event("change", { bubbles: true }));
+        } catch {}
+      } else {
+        // ContentEditable (ProseMirror, Lexical, Quill) — avoid global selectAll crash
+        let usedExec = false;
+        try {
+          const sel = win.getSelection?.();
+          if (sel) {
+            const range = doc.createRange();
+            range.selectNodeContents(el);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+          if (typeof doc.execCommand === "function") {
+            usedExec = doc.execCommand("insertText", false, text);
+          }
+        } catch {
+          usedExec = false;
+        }
+        if (!usedExec) {
+          try {
+            el.textContent = text;
+          } catch {}
+        }
+        try {
+          el.dispatchEvent(new win.InputEvent("input", { bubbles: true, data: text, inputType: "insertText" }));
+        } catch {
+          try { el.dispatchEvent(new win.Event("input", { bubbles: true })); } catch {}
+        }
+      }
+    }
+
+    function looksSignedOut(doc, frameObj, inputSelector) {
+      const realUrl = readUnrewrittenUrl(frameObj.iframe, frameObj.frame) || "";
+      if (/\/(login|signin|sign-in|auth|oauth|sso|accounts\.google)/i.test(realUrl)) {
+        return `Redirected to sign-in page (${realUrl})`;
+      }
+      if (!doc) return "Unable to inspect page document";
+      const pw = safeQuery(doc, 'input[type="password"]');
+      const target = inputSelector ? safeQuery(doc, inputSelector) : null;
+      if (pw && !target) {
+        return "Password / sign-in form detected instead of chat input";
+      }
+      if (inputSelector && !target) {
+        const bodyTxt = (doc.body?.textContent || "").slice(0, 600).toLowerCase();
+        if (/(log in|sign in|create an account|session expired|continue with google)/i.test(bodyTxt)) {
+          return "Sign-in prompt detected on chatbot page";
+        }
+      }
+      return null;
+    }
+
+    /* ============================================================
+       PER-CHAT PROVIDER TAB LIFECYCLE
+       Chat sources ALWAYS stay independent of chat's Secure/Temp browser storage!
+       ============================================================ */
+    const PROVIDER_URLS = {
+      "google-ai": "https://www.google.com/search?udm=50&hl=en",
+      inception: "https://chat.inceptionlabs.ai/",
+      qwen: "https://chat.qwen.ai/",
+      "duck-ai": "https://duck.ai/",
+    };
+
+    function isAnonProvider(providerKey) {
+      return providerKey === "google-ai" || providerKey === "inception" || providerKey === "qwen";
+    }
+
+    function makeProviderTabKey(chatId, providerKey) {
+      return `${chatId || "default"}::${providerKey}`;
+    }
+
+    function navigateAndWait(frameObj, url, timeoutMs = 18000) {
+      return new Promise((resolve) => {
+        let done = false;
+        const timer = setTimeout(() => {
+          if (done) return;
+          done = true;
+          frameObj.iframe.removeEventListener("load", onLoad);
+          resolve(false);
+        }, timeoutMs);
+        function onLoad() {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          frameObj.loaded = true;
+          resolve(true);
+        }
+        frameObj.iframe.addEventListener("load", onLoad, { once: true });
+        try {
+          frameObj.frame.go(url);
+        } catch {
+          if (!done) {
+            done = true;
+            clearTimeout(timer);
+            resolve(false);
+          }
+        }
+      });
+    }
+
+    async function ensureProviderTab(chatId, providerKey, customUrl = null, autoNavigate = true) {
+      const key = makeProviderTabKey(chatId, providerKey);
+      if (providerTabs.has(key)) return providerTabs.get(key);
+
+      const iframe = document.createElement("iframe");
+      iframe.className = "sj-tab-frame";
+      iframe.setAttribute("allow", "clipboard-read; clipboard-write");
+      iframe.setAttribute("data-provider-tab", key);
+      tabsStage.appendChild(iframe);
+
+      // Chat sources use anonController (for Google/Inception/Qwen) or mainController (for Duck.ai/BYO)
+      // so Secure/Temporary browser storage NEVER logs the user out of Qwen/Duck.ai/BYO!
+      const anon = isAnonProvider(providerKey);
+      const ctrl = anon ? anonController : mainController;
+      const plugins = anon ? [new AnonShieldPlugin()] : [];
+      const frame = ctrl.createFrame(iframe, { plugins });
+
+      const tabObj = {
+        key,
+        chatId,
+        providerKey,
+        iframe,
+        frame,
+        loaded: false,
+        anon,
+        url: customUrl || PROVIDER_URLS[providerKey] || "https://duckduckgo.com",
+      };
+      providerTabs.set(key, tabObj);
+
+      if (autoNavigate && tabObj.url) {
+        await navigateAndWait(tabObj, tabObj.url, 18000);
+        await sleep(1000);
+      }
+      return tabObj;
+    }
+
+    function closeProviderTab({ chatId, providerKey }) {
+      const key = makeProviderTabKey(chatId, providerKey);
+      const tabObj = providerTabs.get(key);
+      if (!tabObj) return;
+      if (inspectedKey === key) {
+        inspectedKey = null;
+        post({ type: "provider:inspect-changed", inspecting: false });
+      }
+      tabObj.iframe.remove();
+      providerTabs.delete(key);
+    }
+
+    function closeAllProviderTabsForChat({ chatId }) {
+      const prefix = `${chatId}::`;
+      for (const [key, tabObj] of providerTabs) {
+        if (key.startsWith(prefix)) {
+          if (inspectedKey === key) {
+            inspectedKey = null;
+            post({ type: "provider:inspect-changed", inspecting: false });
+          }
+          tabObj.iframe.remove();
+          providerTabs.delete(key);
+        }
+      }
+    }
+
+    async function inspectProviderTab({ chatId, providerKey, customUrl }) {
+      const tabObj = await ensureProviderTab(chatId, providerKey, customUrl, true);
+      if (inspectedKey && inspectedKey !== tabObj.key) {
+        providerTabs.get(inspectedKey)?.iframe.classList.remove("inspected");
+      }
+      inspectedKey = tabObj.key;
+      tabObj.iframe.classList.add("inspected");
+      statusOverlay.classList.add("hidden");
+      const realUrl = readUnrewrittenUrl(tabObj.iframe, tabObj.frame) || tabObj.url;
+      post({ type: "provider:inspect-changed", inspecting: true, chatId, providerKey, url: realUrl });
+    }
+
+    function hideInspectedProviderTab() {
+      if (!inspectedKey) return;
+      const tabObj = providerTabs.get(inspectedKey);
+      tabObj?.iframe.classList.remove("inspected");
+      inspectedKey = null;
+      post({ type: "provider:inspect-changed", inspecting: false });
+    }
+
+    async function resetProviderNewChat({ chatId, providerKey, customUrl, newChatSelector }) {
+      const key = makeProviderTabKey(chatId, providerKey);
+      const tabObj = providerTabs.get(key);
+      if (!tabObj) return;
+      if (newChatSelector && tabObj.iframe.contentDocument) {
+        const btn = safeQuery(tabObj.iframe.contentDocument, newChatSelector);
+        if (btn) {
+          btn.click();
+          await sleep(600);
+          return;
+        }
+      }
+      const targetUrl = customUrl || PROVIDER_URLS[providerKey];
+      if (targetUrl) {
+        await navigateAndWait(tabObj, targetUrl, 16000);
+      }
+    }
+
+    /* ============================================================
+       BYO HEADLESS CHATBOT RUNNER (Crash-Hardened)
+       ============================================================ */
+    function sanitizeByoOutput(rawText, promptText) {
+      if (!rawText) return "";
+      const clean = rawText.trim();
+      const pClean = (promptText || "").trim();
+      if (!clean || !pClean) return clean;
+      if (clean === pClean) return "";
+      if (clean.startsWith(pClean)) {
+        const rest = clean.slice(pClean.length).trim();
+        if (!rest) return "";
+        return rest;
+      }
+      return clean;
+    }
+
+    function readElementTextSafe(el) {
+      if (!el) return "";
+      try {
+        return (el.innerText ?? el.textContent ?? "").trim();
+      } catch {
+        try { return (el.textContent || "").trim(); } catch { return ""; }
+      }
+    }
+
+    async function runByoChat({ requestId, chatId, providerKey = "byo", url, inputSelector, outputSelector, sendSelector, prompt }) {
+      try {
+        let targetOrigin = "";
+        try {
+          targetOrigin = new URL(url).origin;
+        } catch {
+          post({ type: "chat:error", requestId, error: `Invalid BYO URL: "${url}". Edit your BYO profile.` });
+          return;
+        }
+        if (!inputSelector || !outputSelector) {
+          post({ type: "chat:error", requestId, error: "BYO Input and Output selectors must both be defined." });
+          return;
+        }
+
+        const tabObj = await ensureProviderTab(chatId, providerKey, url, false);
+        const curUrl = readUnrewrittenUrl(tabObj.iframe, tabObj.frame);
+        if (!tabObj.loaded || !curUrl || !curUrl.startsWith(targetOrigin)) {
+          post({ type: "chat:status", requestId, status: "Loading BYO chatbot in hidden Scramjet tab..." });
+          await navigateAndWait(tabObj, url, 18000);
+          await sleep(1400);
+        }
+
+        let inputEl = null;
+        for (let i = 0; i < 16; i++) {
+          const d = tabObj.iframe.contentDocument;
+          if (d) inputEl = safeQuery(d, inputSelector);
+          if (inputEl) break;
+          await sleep(450);
+        }
+
+        const doc = tabObj.iframe.contentDocument;
+        const win = tabObj.iframe.contentWindow;
+        const authErr = looksSignedOut(doc, tabObj, inputSelector);
+        if (authErr || !inputEl || !doc || !win) {
+          post({
+            type: "byo:auth-required",
+            requestId,
+            chatId,
+            providerKey,
+            url,
+            reason: authErr || `Input element (${inputSelector}) not found — session may be signed out.`,
+          });
+          return;
+        }
+
+        const prevMatches = safeQueryAll(doc, outputSelector).filter((el) => el !== inputEl && !el.contains?.(inputEl));
+        const prevCount = prevMatches.length;
+        const prevLastText = readElementTextSafe(prevMatches.at(-1));
+
+        setNativeInputValue(doc, inputEl, prompt);
+        await sleep(160);
+
+        if (sendSelector) {
+          const btn = safeQuery(doc, sendSelector);
+          if (btn && !btn.disabled) {
+            try { btn.click(); } catch {}
+          }
+        } else {
+          try {
+            inputEl.dispatchEvent(
+              new win.KeyboardEvent("keydown", {
+                key: "Enter",
+                code: "Enter",
+                keyCode: 13,
+                which: 13,
+                bubbles: true,
+                cancelable: true,
+              })
+            );
+          } catch {}
+        }
+
+        post({ type: "chat:status", requestId, status: "Waiting for BYO chatbot response..." });
+        await sleep(450);
+
+        let lastText = "";
+        let stableTicks = 0;
+        const started = Date.now();
+        while (Date.now() - started < 45000) {
+          await sleep(350);
+          const curDoc = tabObj.iframe.contentDocument;
+          if (!curDoc) continue;
+          const curInput = safeQuery(curDoc, inputSelector);
+          const curAuthErr = looksSignedOut(curDoc, tabObj, inputSelector);
+          if (curAuthErr) {
+            post({ type: "byo:auth-required", requestId, chatId, providerKey, url, reason: curAuthErr });
+            return;
+          }
+
+          // Only inspect last 8 nodes so overly broad selectors never stall the tab
+          const allMatches = safeQueryAll(curDoc, outputSelector)
+            .filter((el) => el !== curInput && !el.contains?.(curInput));
+          const tail = allMatches.slice(-8);
+
+          let candidate = "";
+          if (allMatches.length > prevCount) {
+            for (let idx = tail.length - 1; idx >= 0; idx--) {
+              const cleaned = sanitizeByoOutput(readElementTextSafe(tail[idx]), prompt);
+              if (cleaned && cleaned !== prevLastText) {
+                candidate = cleaned;
+                break;
+              }
+            }
+          } else if (tail.length > 0) {
+            const curLast = sanitizeByoOutput(readElementTextSafe(tail.at(-1)), prompt);
+            if (curLast && curLast !== prevLastText) candidate = curLast;
+          }
+
+          if (candidate && candidate !== lastText) {
+            lastText = candidate;
+            stableTicks = 0;
+            post({ type: "chat:replace", requestId, text: lastText });
+          } else if (lastText) {
+            stableTicks++;
+            if (stableTicks >= 5) break;
+          }
+        }
+
+        if (!lastText) {
+          post({
+            type: "chat:error",
+            requestId,
+            error: "No response appeared in the defined output selector. Click Inspect to verify login or refine selectors.",
+          });
+        } else {
+          post({ type: "chat:done", requestId, text: lastText });
+        }
+      } catch (err) {
+        post({ type: "chat:error", requestId, error: `BYO error: ${err.message}` });
+      }
+    }
+
+    /* ============================================================
+       BUILT-IN PROVIDERS (GOOGLE AI, INCEPTION, QWEN, DUCK.AI)
+       ============================================================ */
+    function cleanGoogleAiText(container, prompt = "") {
+      if (!container) return "";
+      const clone = container.cloneNode(true);
+      clone.querySelectorAll("style, script, button, [role='button'], svg").forEach((n) => n.remove());
+      let txt = (clone.textContent || clone.innerText || "").trim();
+      txt = txt
+        .replace(/^[\s\S]*?AI Mode reply for[^\n]*/i, "")
+        .replace(/\[Highlight start\]\s*/gi, "")
+        .replace(/\s*\[Highlight end\]/gi, "")
+        .replace(/Shared \d+ files?/gi, "")
+        .replace(/Show (all|less)/gi, "")
+        .replace(/AI can make mistakes, so double-check responses[\s\S]*$/i, "")
+        .replace(/Copied to clipboard|Failed to copy to clipboard\. Try again later\.|Failed to copy/gi, "")
+        .replace(/\b(Good response|Bad response|More About this response)\b/gi, "")
+        .replace(/A copy of this chat will be included[\s\S]*$/i, "")
+        .replace(/Thanks for letting us know[\s\S]*$/i, "")
+        .replace(/\s+([.,!?])/g, "$1")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+      if (prompt && txt.toLowerCase().startsWith(prompt.toLowerCase())) {
+        const rest = txt.slice(prompt.length).trim();
+        if (rest) txt = rest;
+      }
+      return txt;
+    }
+
+    function hookGoogleAsyncFetch(win, cb) {
+      if (win.__aetherGoogleHooked) {
+        win.__activeGoogleCb = cb;
+        return;
+      }
+      win.__aetherGoogleHooked = true;
+      win.__activeGoogleCb = cb;
+      const origFetch = win.fetch.bind(win);
+      win.fetch = async (input, init) => {
+        const resp = await origFetch(input, init);
+        try {
+          const u = typeof input === "string" ? input : input?.url || "";
+          if ((u.includes("/async/folwr") || u.includes("/async/folif")) && win.__activeGoogleCb) {
+            const txt = await resp.clone().text();
+            win.__activeGoogleCb(txt);
+          }
+        } catch {}
+        return resp;
+      };
+      const OrigXHR = win.XMLHttpRequest;
+      if (OrigXHR) {
+        const origOpen = OrigXHR.prototype.open;
+        OrigXHR.prototype.open = function (method, url, ...rest) {
+          this.__aetherUrl = String(url || "");
+          return origOpen.call(this, method, url, ...rest);
+        };
+        const origSend = OrigXHR.prototype.send;
+        OrigXHR.prototype.send = function (...args) {
+          if (this.__aetherUrl && (this.__aetherUrl.includes("/async/folwr") || this.__aetherUrl.includes("/async/folif"))) {
+            this.addEventListener("load", () => {
+              try {
+                if (win.__activeGoogleCb && typeof this.responseText === "string") {
+                  win.__activeGoogleCb(this.responseText);
+                }
+              } catch {}
+            });
+          }
+          return origSend.apply(this, args);
+        };
+      }
+    }
+
+    async function runBuiltInProvider({ requestId, chatId, provider, prompt, resetSession = false }) {
+      try {
+        if (resetSession) {
+          if (isAnonProvider(provider)) anonController.cookieJar.clear();
+          closeProviderTab({ chatId, providerKey: provider });
+        }
+
+        if (provider === "google-ai") {
+          post({ type: "chat:status", requestId, status: "Querying Google AI Mode..." });
+          const gFrame = await ensureProviderTab(chatId, "google-ai", null, false);
+
+          if (!gFrame.loaded) {
+            await navigateAndWait(gFrame, "https://www.google.com/search?udm=50&hl=en", 18000);
+            await sleep(1100);
+          }
+
+          let doc = gFrame.iframe.contentDocument;
+          let win = gFrame.iframe.contentWindow;
+          if (!doc || !win) throw new Error("Google AI frame inaccessible");
+
+          let streamedAsyncAnswer = "";
+          hookGoogleAsyncFetch(win, (htmlFrag) => {
+            try {
+              const tmp = doc.createElement("div");
+              tmp.innerHTML = htmlFrag;
+              const aimc = tmp.querySelector('[data-subtree="aimc"], [data-scope-id="turn"], .Zkbeff');
+              if (aimc) {
+                const parsed = cleanGoogleAiText(aimc, prompt);
+                if (parsed && parsed.length > streamedAsyncAnswer.length) {
+                  streamedAsyncAnswer = parsed;
+                  post({ type: "chat:replace", requestId, text: streamedAsyncAnswer });
+                }
+              }
+            } catch {}
+          });
+
+          const cleanGoogleMainDiff = (d, beforeTxt) => {
+            const root = d.querySelector('[role="main"], #center_col, #search, main') || d.body;
+            if (!root) return "";
+            const clone = root.cloneNode(true);
+            clone.querySelectorAll("style, script, button, [role='button'], svg, header, nav, form, textarea, input").forEach((n) => n.remove());
+            let txt = (clone.innerText || clone.textContent || "").trim();
+            txt = txt
+              .replace(/^[\s\S]*?AI Mode reply for[^\n]*/i, "")
+              .replace(/^[\s\S]*?What's on your mind\?/i, "")
+              .replace(/^AI Mode\s*(All\s*Images\s*Videos\s*News\s*More)?/i, "")
+              .replace(/\[Highlight start\]\s*/gi, "")
+              .replace(/\s*\[Highlight end\]/gi, "")
+              .replace(/AI can make mistakes, so double-check responses[\s\S]*$/i, "")
+              .replace(/A copy of this chat will be included[\s\S]*$/i, "")
+              .replace(/Thanks for letting us know[\s\S]*$/i, "")
+              .replace(/Ask anything[\s\S]*$/i, "")
+              .replace(/\n{3,}/g, "\n\n")
+              .trim();
+            if (prompt && txt.toLowerCase().startsWith(prompt.toLowerCase())) {
+              txt = txt.slice(prompt.length).trim();
+            }
+            if (!txt || txt === beforeTxt || txt.length < 4) return "";
+            if (/^What are smart ways to save money/i.test(txt)) return "";
+            return txt;
+          };
+
+          const getGoogleTurns = (d) => {
+            if (!d) return [];
+            const raw = [...d.querySelectorAll('[data-subtree="aimc"], [data-scope-id="turn"], .Zkbeff, [data-attrid="ai_overview"]')];
+            const out = [];
+            for (const el of raw) {
+              if (raw.some((other) => other !== el && other.contains(el))) continue;
+              const txt = cleanGoogleAiText(el, prompt);
+              if (txt && txt.length > 1) out.push(txt);
+            }
+            return out;
+          };
+
+          const existingTurns = getGoogleTurns(doc).length;
+          const beforeMainTxt = cleanGoogleMainDiff(doc, "");
+
+          let inputBox = [...doc.querySelectorAll('textarea, [contenteditable="true"], input[aria-label*="Ask" i]')].find((el) => el.offsetParent !== null)
+            || doc.querySelector('textarea, [contenteditable="true"]');
+
+          if (inputBox) {
+            setNativeInputValue(doc, inputBox, prompt);
+            await sleep(220);
+            for (const type of ["keydown", "keypress", "keyup"]) {
+              inputBox.dispatchEvent(
+                new win.KeyboardEvent(type, { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true })
+              );
+            }
+            const submitBtn = [...doc.querySelectorAll('button[aria-label*="Send" i], button[aria-label*="Submit" i], button[type="submit"]')].find((b) => !b.disabled);
+            if (submitBtn) submitBtn.click();
+          } else {
+            await navigateAndWait(gFrame, `https://www.google.com/search?q=${encodeURIComponent(prompt)}&udm=50&aep=107&cs=1&hl=en`, 18000);
+          }
+
+          let answer = "";
+          let stable = 0;
+          let triedDirectNavFallback = false;
+          for (let i = 0; i < 55; i++) {
+            await sleep(400);
+            const curDoc = gFrame.iframe.contentDocument;
+            const curWin = gFrame.iframe.contentWindow;
+            if (!curDoc || !curWin) continue;
+            const realUrl = readUnrewrittenUrl(gFrame.iframe, gFrame.frame) || "";
+            if (realUrl.includes("/sorry/")) {
+              win.__activeGoogleCb = null;
+              post({
+                type: "provider:needs-interaction",
+                requestId,
+                provider,
+                url: realUrl,
+                reason: "Google requested verification in this session. Click Inspect to complete it.",
+              });
+              return;
+            }
+            if (streamedAsyncAnswer && streamedAsyncAnswer !== answer) {
+              answer = streamedAsyncAnswer;
+              stable = 0;
+            }
+            const turns = getGoogleTurns(curDoc);
+            if (turns.length > existingTurns) {
+              const txt = turns[turns.length - 1];
+              if (txt && txt !== answer) {
+                answer = txt;
+                stable = 0;
+                post({ type: "chat:replace", requestId, text: answer });
+              } else if (answer) {
+                stable++;
+                if (stable >= 4) break;
+              }
+            } else if (i >= 6) {
+              const fallbackTxt = cleanGoogleMainDiff(curDoc, beforeMainTxt);
+              if (fallbackTxt && fallbackTxt !== answer) {
+                answer = fallbackTxt;
+                stable = 0;
+                post({ type: "chat:replace", requestId, text: answer });
+              } else if (answer) {
+                stable++;
+                if (stable >= 4) break;
+              }
+            }
+            if (i === 24 && !answer && !triedDirectNavFallback && !curDoc.querySelector('[data-subtree="aimc"], [data-scope-id="turn"]')) {
+              triedDirectNavFallback = true;
+              await navigateAndWait(gFrame, `https://www.google.com/search?q=${encodeURIComponent(prompt)}&udm=50&aep=107&cs=1&hl=en`, 15000);
+            }
+          }
+          win.__activeGoogleCb = null;
+          if (!answer) {
+            throw new Error("Google AI Mode did not stream a response. Click Inspect to view the tab.");
+          }
+          post({ type: "chat:done", requestId, text: answer });
+          return;
+        }
+
+        if (provider === "inception") {
+          post({ type: "chat:status", requestId, status: "Connecting to Inception Labs Mercury..." });
+          const iFrame = await ensureProviderTab(chatId, "inception", null, true);
+          let doc = iFrame.iframe.contentDocument;
+          let win = iFrame.iframe.contentWindow;
+          if (!doc || !win) throw new Error("Inception frame inaccessible");
+
+          if ((doc.title || "").includes("Security Checkpoint")) {
+            post({ type: "chat:status", requestId, status: "Waiting for Inception browser check..." });
+            for (let w = 0; w < 12; w++) {
+              await sleep(500);
+              doc = iFrame.iframe.contentDocument;
+              if (doc?.querySelector("textarea, [contenteditable='true']")) break;
+            }
+          }
+
+          if (!win.__aetherFetchHooked) {
+            win.__aetherFetchHooked = true;
+            const origFetch = win.fetch.bind(win);
+            win.fetch = async (input, init) => {
+              const resp = await origFetch(input, init);
+              const u = typeof input === "string" ? input : input?.url || "";
+              if (u.includes("/api/chat") && resp.body && win.__activeInceptionCb) {
+                win.__activeInceptionCb(resp.clone());
+              }
+              return resp;
+            };
+          }
+
+          const inputEl = doc?.querySelector("textarea, [contenteditable='true']");
+          if (!inputEl) {
+            post({
+              type: "provider:needs-interaction",
+              requestId,
+              provider,
+              url: "https://chat.inceptionlabs.ai/",
+              reason: "Inception Labs is showing a verification checkpoint. Click Inspect to complete it.",
+            });
+            return;
+          }
+
+          let capturedResolve;
+          const capturedPromise = new Promise((res) => (capturedResolve = res));
+          let accumulated = "";
+          win.__activeInceptionCb = async (resp) => {
+            try {
+              const reader = resp.body.getReader();
+              const dec = new TextDecoder();
+              let buf = "";
+              while (true) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                buf += dec.decode(value, { stream: true });
+                const lines = buf.split("\n");
+                buf = lines.pop() || "";
+                for (const line of lines) {
+                  if (!line.startsWith("data: ")) continue;
+                  const payload = line.slice(6).trim();
+                  if (payload === "[DONE]") continue;
+                  try {
+                    const obj = JSON.parse(payload);
+                    if (obj.type === "text-delta" && obj.delta) {
+                      accumulated += obj.delta;
+                      post({ type: "chat:replace", requestId, text: accumulated });
+                    }
+                  } catch {}
+                }
+              }
+              capturedResolve(accumulated);
+            } catch {
+              capturedResolve(accumulated);
+            }
+          };
+
+          setNativeInputValue(doc, inputEl, prompt);
+          await sleep(160);
+          inputEl.dispatchEvent(
+            new win.KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true })
+          );
+
+          const finalTxt = await Promise.race([
+            capturedPromise,
+            sleep(30000).then(() => accumulated),
+          ]);
+          win.__activeInceptionCb = null;
+          if (!finalTxt) throw new Error("Inception Labs did not return a response.");
+          post({ type: "chat:done", requestId, text: finalTxt });
+          return;
+        }
+
+        if (provider === "qwen") {
+          post({ type: "chat:status", requestId, status: "Connecting to Qwen Chat..." });
+          const qFrame = await ensureProviderTab(chatId, "qwen", null, true);
+          let doc = qFrame.iframe.contentDocument;
+          let win = qFrame.iframe.contentWindow;
+          if (!doc || !win) throw new Error("Qwen frame inaccessible");
+
+          if (!win.__aetherFetchHooked) {
+            win.__aetherFetchHooked = true;
+            const origFetch = win.fetch.bind(win);
+            win.fetch = async (input, init) => {
+              const resp = await origFetch(input, init);
+              const u = typeof input === "string" ? input : input?.url || "";
+              if (u.includes("/api/v2/chat/completions") && resp.body && win.__activeQwenCb) {
+                win.__activeQwenCb(resp.clone());
+              }
+              return resp;
+            };
+          }
+
+          let inputEl = null;
+          for (let w = 0; w < 10; w++) {
+            doc = qFrame.iframe.contentDocument;
+            inputEl = doc?.querySelector("textarea, [contenteditable='true']");
+            if (inputEl) break;
+            await sleep(400);
+          }
+
+          if (!inputEl) {
+            post({
+              type: "provider:needs-interaction",
+              requestId,
+              provider,
+              url: "https://chat.qwen.ai/",
+              reason: "Qwen requires verification or sign-in. Click Inspect to open its tab.",
+            });
+            return;
+          }
+
+          let qwenDone;
+          const qwenPromise = new Promise((res) => (qwenDone = res));
+          let answer = "";
+          let thinking = "";
+
+          win.__activeQwenCb = async (resp) => {
+            try {
+              const reader = resp.body.getReader();
+              const dec = new TextDecoder();
+              let buf = "";
+              while (true) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                buf += dec.decode(value, { stream: true });
+                const lines = buf.split("\n");
+                buf = lines.pop() || "";
+                for (const line of lines) {
+                  if (!line.startsWith("data:")) continue;
+                  const payload = line.slice(5).trim();
+                  if (!payload || payload === "[DONE]") continue;
+                  try {
+                    const obj = JSON.parse(payload);
+                    const delta = obj?.choices?.[0]?.delta;
+                    if (!delta) continue;
+                    if (delta.phase === "thinking_summary" && delta.extra?.summary_thought?.content) {
+                      thinking = delta.extra.summary_thought.content.join("\n");
+                      post({ type: "chat:thinking", requestId, thinking });
+                    }
+                    if (delta.phase === "answer" && delta.content) {
+                      answer += delta.content;
+                      post({ type: "chat:replace", requestId, text: answer, thinking });
+                    }
+                  } catch {}
+                }
+              }
+              qwenDone({ answer, thinking });
+            } catch {
+              qwenDone({ answer, thinking });
+            }
+          };
+
+          setNativeInputValue(doc, inputEl, prompt);
+          await sleep(180);
+          for (const type of ["keydown", "keypress", "keyup"]) {
+            inputEl.dispatchEvent(
+              new win.KeyboardEvent(type, { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true })
+            );
+          }
+          const qSend = [...doc.querySelectorAll('button[type="submit"], button[id*="send" i], button[class*="send" i]')].find((b) => !b.disabled);
+          if (qSend) qSend.click();
+
+          const qDomSel = '.qwen-markdown, .markdown-body, [class*="message-content"], [class*="assistant"]';
+          const prevQCount = doc.querySelectorAll(qDomSel).length;
+          const prevQLast = doc.querySelectorAll(qDomSel)[prevQCount - 1]?.innerText?.trim() || "";
+
+          const res = await Promise.race([
+            qwenPromise,
+            (async () => {
+              let domAns = "";
+              let stable = 0;
+              for (let i = 0; i < 60; i++) {
+                await sleep(500);
+                if (answer) return { answer, thinking };
+                const curDoc = qFrame.iframe.contentDocument;
+                const nodes = [...(curDoc?.querySelectorAll(qDomSel) || [])];
+                if (nodes.length > prevQCount) {
+                  const cleaned = sanitizeByoOutput(nodes[nodes.length - 1]?.innerText || "", prompt);
+                  if (cleaned && cleaned !== prevQLast) {
+                    if (cleaned !== domAns) {
+                      domAns = cleaned;
+                      stable = 0;
+                      post({ type: "chat:replace", requestId, text: domAns });
+                    } else {
+                      stable++;
+                      if (stable >= 4) return { answer: domAns, thinking };
+                    }
+                  }
+                }
+              }
+              return { answer: domAns || answer, thinking };
+            })(),
+          ]);
+          win.__activeQwenCb = null;
+          if (!res.answer) {
+            post({
+              type: "provider:needs-interaction",
+              requestId,
+              provider,
+              url: "https://chat.qwen.ai/",
+              reason: "Qwen did not stream an answer (login or verification prompt may be active). Click Inspect to check.",
+            });
+            return;
+          }
+          post({ type: "chat:done", requestId, text: res.answer, thinking: res.thinking });
+          return;
+        }
+
+        if (provider === "duck-ai") {
+          post({ type: "chat:status", requestId, status: "Connecting to Duck.ai (persistent session)..." });
+          const dFrame = await ensureProviderTab(chatId, "duck-ai", null, true);
+          let doc = dFrame.iframe.contentDocument;
+          let win = dFrame.iframe.contentWindow;
+          if (!doc || !win) throw new Error("Duck.ai frame inaccessible");
+
+          for (let step = 0; step < 3; step++) {
+            const agreeBtn = [...(doc.querySelectorAll("button") || [])].find((b) =>
+              /^(get started|i agree|accept|continue|start chatting)$/i.test((b.innerText || "").trim())
+            );
+            if (agreeBtn) {
+              agreeBtn.click();
+              await sleep(600);
+            }
+          }
+
+          let inputEl = null;
+          for (let w = 0; w < 12; w++) {
+            doc = dFrame.iframe.contentDocument;
+            inputEl = doc?.querySelector('textarea[name="user-prompt"], textarea, [contenteditable="true"]');
+            if (inputEl && inputEl.offsetParent !== null) break;
+            await sleep(400);
+          }
+
+          const authIssue = looksSignedOut(doc, dFrame, 'textarea, [contenteditable="true"]');
+          if (authIssue || !inputEl) {
+            post({
+              type: "byo:auth-required",
+              requestId,
+              chatId,
+              providerKey: "duck-ai",
+              url: "https://duck.ai/",
+              reason: authIssue || "Duck.ai requires authentication or onboarding. Click Re-Sign In / Inspect to sign in.",
+            });
+            return;
+          }
+
+          let duckStream = "";
+          if (!win.__aetherDuckHooked) {
+            win.__aetherDuckHooked = true;
+            const origFetch = win.fetch.bind(win);
+            win.fetch = async (input, init) => {
+              const resp = await origFetch(input, init);
+              const u = typeof input === "string" ? input : input?.url || "";
+              if ((u.includes("/duckchat/v1/chat") || u.includes("/chat")) && resp.body && win.__activeDuckCb) {
+                win.__activeDuckCb(resp.clone());
+              }
+              return resp;
+            };
+          }
+
+          win.__activeDuckCb = async (resp) => {
+            try {
+              const ct = resp.headers.get("content-type") || "";
+              if (!ct.includes("event-stream")) return;
+              const reader = resp.body.getReader();
+              const dec = new TextDecoder();
+              let buf = "";
+              while (true) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                buf += dec.decode(value, { stream: true });
+                const lines = buf.split("\n");
+                buf = lines.pop() || "";
+                for (const line of lines) {
+                  if (!line.startsWith("data:")) continue;
+                  const payload = line.slice(5).trim();
+                  if (!payload || payload === "[DONE]") continue;
+                  try {
+                    const obj = JSON.parse(payload);
+                    if (obj.message) {
+                      duckStream += obj.message;
+                      post({ type: "chat:replace", requestId, text: duckStream });
+                    }
+                  } catch {}
+                }
+              }
+            } catch {}
+          };
+
+          const msgSel = '[data-testid="message-assistant"], [data-author="assistant"], [class*="assistant" i], article, .prose';
+          const prevCount = doc.querySelectorAll(msgSel).length;
+          const prevLast = doc.querySelectorAll(msgSel)[prevCount - 1]?.innerText?.trim() || "";
+
+          setNativeInputValue(doc, inputEl, prompt);
+          await sleep(160);
+          inputEl.dispatchEvent(
+            new win.KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true })
+          );
+          const sendBtn = [...doc.querySelectorAll('button[type="submit"], button[aria-label*="Send" i]')].find((b) => !b.disabled);
+          if (sendBtn) sendBtn.click();
+
+          await sleep(450);
+          let answer = "";
+          let stable = 0;
+          for (let i = 0; i < 45; i++) {
+            await sleep(400);
+            if (duckStream && duckStream !== answer) {
+              answer = duckStream;
+              stable = 0;
+            } else {
+              const curDoc = dFrame.iframe.contentDocument;
+              const nodes = [...(curDoc?.querySelectorAll(msgSel) || [])];
+              if (nodes.length > prevCount || nodes.length > 0) {
+                for (let k = nodes.length - 1; k >= 0; k--) {
+                  const cleaned = sanitizeByoOutput(nodes[k]?.innerText || "", prompt);
+                  if (cleaned && cleaned !== prevLast) {
+                    if (cleaned !== answer) {
+                      answer = cleaned;
+                      stable = 0;
+                      post({ type: "chat:replace", requestId, text: answer });
+                    }
+                    break;
+                  }
+                }
+              }
+            }
+            if (answer) {
+              stable++;
+              if (stable >= 5) break;
+            }
+            const midAuth = looksSignedOut(dFrame.iframe.contentDocument, dFrame, 'textarea, [contenteditable="true"]');
+            if (midAuth) {
+              win.__activeDuckCb = null;
+              post({
+                type: "byo:auth-required",
+                requestId,
+                chatId,
+                providerKey: "duck-ai",
+                url: "https://duck.ai/",
+                reason: midAuth,
+              });
+              return;
+            }
+          }
+
+          win.__activeDuckCb = null;
+          if (!answer) {
+            post({
+              type: "byo:auth-required",
+              requestId,
+              chatId,
+              providerKey: "duck-ai",
+              url: "https://duck.ai/",
+              reason: "Duck.ai did not return an answer (authentication or captcha may be required). Click Re-Sign In to check.",
+            });
+            return;
+          }
+          post({ type: "chat:done", requestId, text: answer });
+        }
+      } catch (err) {
+        post({ type: "chat:error", requestId, error: err.message });
+      }
+    }
+
+    /* ============================================================
+       AI BROWSER AUTOMATION (AGENTIC MODE ONLY)
+       ============================================================ */
+    function moveAiCursor(doc, x, y, pulse = false) {
+      if (!doc?.body) return;
+      let cursor = doc.getElementById("aether-ai-cursor");
+      if (!cursor) {
+        cursor = doc.createElement("div");
+        cursor.id = "aether-ai-cursor";
+        Object.assign(cursor.style, {
+          position: "fixed",
+          width: "18px",
+          height: "18px",
+          borderRadius: "50%",
+          border: "2px solid #38bdf8",
+          background: "rgba(139, 117, 255, 0.35)",
+          boxShadow: "0 0 16px rgba(56, 189, 248, 0.9)",
+          pointerEvents: "none",
+          zIndex: "2147483647",
+          transform: "translate(-50%, -50%)",
+          transition: "left 0.18s ease-out, top 0.18s ease-out, transform 0.12s ease",
+        });
+        doc.body.appendChild(cursor);
+      }
+      cursor.style.left = `${x}px`;
+      cursor.style.top = `${y}px`;
+      if (pulse) {
+        cursor.style.transform = "translate(-50%, -50%) scale(1.6)";
+        setTimeout(() => {
+          cursor.style.transform = "translate(-50%, -50%) scale(1)";
+        }, 160);
+      }
+    }
+
+    function resolveTargetElement(doc, { elementId, selector, x, y }) {
+      if (!doc) return null;
+      if (elementId !== undefined && elementId !== null) {
+        const byEid = safeQuery(doc, `[data-aether-eid="${String(elementId)}"]`);
+        if (byEid) return byEid;
+      }
+      if (selector) {
+        const bySel = safeQuery(doc, selector);
+        if (bySel) return bySel;
+      }
+      if (typeof x === "number" && typeof y === "number") {
+        try { return doc.elementFromPoint(x, y); } catch { return null; }
+      }
+      return null;
+    }
+
+    function getActiveTabOrFirst() {
+      if (activeTabId && tabs.has(activeTabId)) return tabs.get(activeTabId);
+      return tabs.values().next().value || null;
+    }
+
+    async function runBrowserAutomation(msg) {
+      const { requestId, action } = msg;
+      try {
+        const tab = getActiveTabOrFirst();
+        if (!tab) {
+          post({ type: "browser:result", requestId, ok: false, error: "No active Scramjet tab open." });
+          return;
+        }
+        const doc = tab.iframe.contentDocument;
+        const win = tab.iframe.contentWindow;
+
+        if (action === "wait") {
+          if (msg.selector) {
+            const started = Date.now();
+            const timeout = Math.min(msg.ms || 8000, 12000);
+            while (Date.now() - started < timeout) {
+              if (safeQuery(tab.iframe.contentDocument, msg.selector)) {
+                post({ type: "browser:result", requestId, ok: true, data: { found: true, selector: msg.selector } });
+                return;
+              }
+              await sleep(250);
+            }
+            post({ type: "browser:result", requestId, ok: false, error: `Timed out waiting for ${msg.selector}` });
+            return;
+          }
+          await sleep(Math.min(msg.ms || 1000, 10000));
+          post({ type: "browser:result", requestId, ok: true, data: { waitedMs: Math.min(msg.ms || 1000, 10000) } });
+          return;
+        }
+
+        if (!doc || !win) {
+          post({ type: "browser:result", requestId, ok: false, error: "Tab document is still loading or unavailable." });
+          return;
+        }
+
+        if (action === "inspect") {
+          const selectors = 'a[href], button, input, textarea, select, [role="button"], [role="textbox"], [role="combobox"], [role="option"], [role="checkbox"], [role="radio"], [contenteditable="true"]';
+          const nodes = safeQueryAll(doc, selectors);
+          const elements = [];
+          let eid = 0;
+          for (const el of nodes) {
+            const r = el.getBoundingClientRect();
+            if (r.width < 2 || r.height < 2) continue;
+            if (r.bottom < -100 || r.top > win.innerHeight + 400) continue;
+            el.setAttribute("data-aether-eid", String(eid));
+            const label = (
+              el.innerText ||
+              el.value ||
+              el.getAttribute("aria-label") ||
+              el.getAttribute("placeholder") ||
+              el.getAttribute("title") ||
+              ""
+            ).replace(/\s+/g, " ").trim().slice(0, 80);
+            elements.push({
+              eid,
+              tag: el.tagName.toLowerCase(),
+              type: el.getAttribute("type") || undefined,
+              role: el.getAttribute("role") || undefined,
+              text: label,
+              selector: computeUniqueSelector(el),
+              rect: { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), w: Math.round(r.width), h: Math.round(r.height) },
+            });
+            eid++;
+            if (elements.length >= 60) break;
+          }
+          const visibleText = (doc.body?.innerText || "").replace(/\s+/g, " ").trim().slice(0, msg.maxChars || 3000);
+          post({
+            type: "browser:result",
+            requestId,
+            ok: true,
+            data: {
+              url: readUnrewrittenUrl(tab.iframe, tab.frame) || tab.url,
+              title: doc.title || tab.title,
+              viewport: { w: win.innerWidth, h: win.innerHeight },
+              scroll: { x: Math.round(win.scrollX), y: Math.round(win.scrollY) },
+              elements,
+              visibleText,
+            },
+          });
+          return;
+        }
+
+        if (action === "mouse" || action === "hover") {
+          const mAction = action === "hover" ? "move" : (msg.mouseAction || "click");
+          if (mAction === "wheel") {
+            win.scrollBy({ top: msg.deltaY || 400, left: msg.deltaX || 0, behavior: "smooth" });
+            post({ type: "browser:result", requestId, ok: true, data: { scrolledBy: msg.deltaY || 400 } });
+            return;
+          }
+          const target = resolveTargetElement(doc, msg);
+          let cx = msg.x;
+          let cy = msg.y;
+          if (target) {
+            target.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+            const r = target.getBoundingClientRect();
+            cx = Math.round(r.left + r.width / 2);
+            cy = Math.round(r.top + r.height / 2);
+          }
+          if (typeof cx !== "number" || typeof cy !== "number") {
+            post({ type: "browser:result", requestId, ok: false, error: "Mouse target not found." });
+            return;
+          }
+          moveAiCursor(doc, cx, cy, mAction !== "move");
+          const evOpts = { bubbles: true, cancelable: true, view: win, clientX: cx, clientY: cy, button: mAction === "rightclick" ? 2 : 0 };
+          const hit = target || doc.elementFromPoint(cx, cy) || doc.body;
+          hit.dispatchEvent(new win.PointerEvent("pointerover", evOpts));
+          hit.dispatchEvent(new win.MouseEvent("mouseover", evOpts));
+          hit.dispatchEvent(new win.PointerEvent("pointermove", evOpts));
+          hit.dispatchEvent(new win.MouseEvent("mousemove", evOpts));
+          if (mAction === "down" || mAction === "click" || mAction === "dblclick" || mAction === "rightclick") {
+            hit.dispatchEvent(new win.PointerEvent("pointerdown", evOpts));
+            hit.dispatchEvent(new win.MouseEvent("mousedown", evOpts));
+          }
+          if (mAction === "up" || mAction === "click" || mAction === "dblclick" || mAction === "rightclick") {
+            hit.dispatchEvent(new win.PointerEvent("pointerup", evOpts));
+            hit.dispatchEvent(new win.MouseEvent("mouseup", evOpts));
+          }
+          if (mAction === "click") {
+            hit.focus?.();
+            if (typeof hit.click === "function") hit.click();
+            else hit.dispatchEvent(new win.MouseEvent("click", evOpts));
+          } else if (mAction === "dblclick") {
+            hit.dispatchEvent(new win.MouseEvent("dblclick", evOpts));
+          } else if (mAction === "rightclick") {
+            hit.dispatchEvent(new win.MouseEvent("contextmenu", evOpts));
+          }
+          post({
+            type: "browser:result",
+            requestId,
+            ok: true,
+            data: { mouseAction: mAction, x: cx, y: cy, targetTag: hit.tagName?.toLowerCase(), targetText: (hit.innerText || hit.value || "").slice(0, 60) },
+          });
+          return;
+        }
+
+        if (action === "keyboard") {
+          const kAction = msg.keyAction || "type";
+          const target = resolveTargetElement(doc, msg) || doc.activeElement || doc.body;
+          if (target) {
+            const r = target.getBoundingClientRect?.();
+            if (r && r.width) moveAiCursor(doc, Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2), true);
+            target.focus?.();
+          }
+          if (kAction === "type") {
+            const txt = String(msg.text ?? "");
+            if (msg.clear && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) {
+              setNativeInputValue(doc, target, "");
+            }
+            setNativeInputValue(doc, target, txt);
+            if (msg.submit) {
+              await sleep(100);
+              target.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+              target.dispatchEvent(new win.KeyboardEvent("keyup", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true }));
+              target.form?.requestSubmit?.();
+            }
+            post({ type: "browser:result", requestId, ok: true, data: { typed: txt.slice(0, 80), submitted: Boolean(msg.submit) } });
+            return;
+          }
+          const key = msg.key || "Enter";
+          const keyInit = {
+            key,
+            code: key.length === 1 ? `Key${key.toUpperCase()}` : key,
+            keyCode: key === "Enter" ? 13 : key === "Escape" ? 27 : key === "Tab" ? 9 : 0,
+            ctrlKey: Boolean(msg.ctrlKey),
+            shiftKey: Boolean(msg.shiftKey),
+            altKey: Boolean(msg.altKey),
+            metaKey: Boolean(msg.metaKey),
+            bubbles: true,
+            cancelable: true,
+          };
+          if (kAction === "keydown" || kAction === "press") target.dispatchEvent(new win.KeyboardEvent("keydown", keyInit));
+          if (kAction === "keyup" || kAction === "press") target.dispatchEvent(new win.KeyboardEvent("keyup", keyInit));
+          if (kAction === "press" && key === "Enter" && target.form) target.form.requestSubmit?.();
+          post({ type: "browser:result", requestId, ok: true, data: { keyAction: kAction, key } });
+          return;
+        }
+
+        if (action === "select") {
+          const target = resolveTargetElement(doc, msg);
+          if (!target) {
+            post({ type: "browser:result", requestId, ok: false, error: "Select target not found." });
+            return;
+          }
+          if (target.tagName === "SELECT") {
+            let matched = false;
+            for (const opt of target.options) {
+              if ((msg.value !== undefined && opt.value === String(msg.value)) || (msg.text && opt.text.toLowerCase().includes(msg.text.toLowerCase()))) {
+                target.value = opt.value;
+                matched = true;
+                break;
+              }
+            }
+            if (!matched && typeof msg.index === "number" && target.options[msg.index]) {
+              target.selectedIndex = msg.index;
+              matched = true;
+            }
+            target.dispatchEvent(new win.Event("input", { bubbles: true }));
+            target.dispatchEvent(new win.Event("change", { bubbles: true }));
+            post({ type: "browser:result", requestId, ok: matched, data: { value: target.value } });
+          } else {
+            target.click?.();
+            post({ type: "browser:result", requestId, ok: true, data: { clickedOption: (target.innerText || "").slice(0, 60) } });
+          }
+          return;
+        }
+
+        if (action === "scroll") {
+          if (msg.selector || msg.elementId !== undefined) {
+            const el = resolveTargetElement(doc, msg);
+            if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+          } else if (msg.mode === "to") {
+            win.scrollTo({ left: msg.x || 0, top: msg.y || 0, behavior: "smooth" });
+          } else {
+            win.scrollBy({ left: msg.x || 0, top: msg.y ?? 500, behavior: "smooth" });
+          }
+          await sleep(250);
+          post({ type: "browser:result", requestId, ok: true, data: { scrollY: Math.round(win.scrollY) } });
+          return;
+        }
+
+        if (action === "extract") {
+          const matches = safeQueryAll(doc, msg.selector || "body").slice(0, 25).map((el) => ({
+            tag: el.tagName.toLowerCase(),
+            text: readElementTextSafe(el).replace(/\s+/g, " ").slice(0, 300),
+            href: el.getAttribute("href") || undefined,
+            value: el.value !== undefined ? String(el.value).slice(0, 200) : undefined,
+          }));
+          post({ type: "browser:result", requestId, ok: true, data: { count: matches.length, matches } });
+          return;
+        }
+
+        post({ type: "browser:result", requestId, ok: false, error: `Unknown browser action: ${action}` });
+      } catch (err) {
+        post({ type: "browser:result", requestId, ok: false, error: err.message });
+      }
+    }
+
+    /* ============================================================
+       POSTMESSAGE DISPATCHER
+       ============================================================ */
+    const pendingCmds = [];
+
+    function dispatchCommand(msg) {
+      switch (msg.type) {
+        case "tab:create":
+          createBrowserTab(msg);
+          break;
+        case "tab:activate":
+          activateTab(msg);
+          break;
+        case "tab:navigate":
+          navigateTab(msg);
+          break;
+        case "tab:back":
+          tabs.get(msg.tabId)?.frame.back();
+          break;
+        case "tab:forward":
+          tabs.get(msg.tabId)?.frame.forward();
+          break;
+        case "tab:reload":
+          tabs.get(msg.tabId)?.frame.reload();
+          break;
+        case "tab:close":
+          closeTab(msg);
+          break;
+        case "tabs:unload-all":
+          unloadTabsForSwitch();
+          break;
+        case "scope:clear":
+          clearScopedStorage(msg);
+          break;
+        case "byo:start-picker":
+          startElementPicker(msg);
+          break;
+        case "byo:send":
+          runByoChat(msg);
+          break;
+        case "ddg:search":
+          runHeadlessDdgSearch(msg);
+          break;
+        case "provider:send":
+          runBuiltInProvider(msg);
+          break;
+        case "provider:inspect":
+          inspectProviderTab(msg);
+          break;
+        case "provider:hide-inspect":
+          hideInspectedProviderTab();
+          break;
+        case "provider:close":
+          closeProviderTab(msg);
+          break;
+        case "provider:close-chat":
+          closeAllProviderTabsForChat(msg);
+          break;
+        case "provider:new-chat":
+          resetProviderNewChat(msg);
+          break;
+        case "anon:reset":
+          anonController?.cookieJar.clear();
+          for (const [k, obj] of providerTabs) {
+            if (obj.anon) {
+              obj.iframe.remove();
+              providerTabs.delete(k);
+            }
+          }
+          post({ type: "anon:reset-done" });
+          break;
+        case "browser:cmd":
+          runBrowserAutomation(msg);
+          break;
+      }
+    }
+
+    window.addEventListener("message", async (e) => {
+      const msg = e.data;
+      if (!msg || !msg.__aetherCmd) return;
+      if (!ready) {
+        pendingCmds.push(msg);
+        return;
+      }
+      dispatchCommand(msg);
+    });
+
+    bootScramjet();
+  </script>
+</body>
+</html>

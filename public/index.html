@@ -1,0 +1,479 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="dark light" />
+  <title>Aether — Agentic Scramjet Browser &amp; AI Workspace</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body data-mode="agentic">
+  <div class="ambient-aurora" aria-hidden="true"></div>
+
+  <!-- Top Command Bar -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-orb" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="12" cy="12" r="9" />
+          <path d="M12 3a14 14 0 0 1 0 18M3 12h18" />
+        </svg>
+      </div>
+      <div class="brand-text">
+        <span class="brand-name">Aether</span>
+        <span class="brand-tag">Scramjet Agentic OS</span>
+      </div>
+    </div>
+
+    <nav class="mode-switcher" aria-label="Workspace Mode">
+      <button type="button" class="mode-btn" data-mode-target="browser">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/></svg>
+        <span>Browser</span>
+      </button>
+      <button type="button" class="mode-btn" data-mode-target="chat">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        <span>Chat</span>
+      </button>
+      <button type="button" class="mode-btn active" data-mode-target="agentic">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/></svg>
+        <span>Agentic Split</span>
+      </button>
+    </nav>
+
+    <div class="topbar-actions">
+      <button type="button" id="swap-split-btn" class="icon-pill" title="Swap split panes">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 3l4 4-4 4M20 7H4M8 21l-4-4 4-4M4 17h16"/></svg>
+        <span>Swap</span>
+      </button>
+      <button type="button" id="backend-status-btn" class="status-pill" command="show-modal" commandfor="settings-dialog">
+        <span class="status-dot" id="backend-dot"></span>
+        <span id="backend-label">Connecting...</span>
+      </button>
+      <button type="button" id="theme-toggle-btn" class="icon-btn" title="Toggle theme" aria-label="Toggle color theme">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+      </button>
+      <button type="button" id="open-settings-btn" class="icon-btn" command="show-modal" commandfor="settings-dialog" title="Settings &amp; GAS Deployment" aria-label="Open Settings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- Main Workspace Stage -->
+  <main class="workspace" id="workspace">
+    <!-- CHAT PANEL -->
+    <section class="pane chat-pane" id="chat-pane" aria-label="AI Chat &amp; Files">
+      <!-- Chat Sidebar: Threads + Local Browser Folder -->
+      <aside class="chat-sidebar" id="chat-sidebar">
+        <div class="sidebar-head">
+          <button type="button" id="new-chat-btn" class="primary-btn full-width">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
+            <span>New Chat + Folder</span>
+          </button>
+          <div class="sidebar-sub-actions">
+            <button type="button" id="new-secure-chat-btn" class="mini-btn secure-btn" title="New Secure Chat with its own isolated browser storage">🔒 Secure</button>
+            <button type="button" id="new-temp-chat-btn" class="mini-btn temp-btn" title="New Temporary Chat (storage &amp; history cleared when you leave)">⏱ Temp</button>
+          </div>
+        </div>
+
+        <div class="sidebar-tabs" role="tablist">
+          <button type="button" class="sidebar-tab active" data-side-tab="chats" role="tab" aria-selected="true">Chats</button>
+          <button type="button" class="sidebar-tab" data-side-tab="files" role="tab" aria-selected="false">
+            Workspace
+            <span class="count-badge" id="files-count-badge">0</span>
+          </button>
+        </div>
+
+        <div class="sidebar-panel active" id="panel-chats">
+          <ul class="chat-list" id="chat-list"></ul>
+        </div>
+
+        <div class="sidebar-panel" id="panel-files">
+          <div class="files-toolbar">
+            <button type="button" id="new-file-btn" class="mini-btn" title="New file in active chat folder">+ File</button>
+            <button type="button" id="new-folder-btn" class="mini-btn" title="New subfolder">+ Folder</button>
+            <button type="button" id="upload-file-btn" class="mini-btn" title="Upload local file">Upload</button>
+            <button type="button" id="link-disk-btn" class="mini-btn accent" title="Sync Workspace to a real disk folder">Sync Disk</button>
+            <input type="file" id="hidden-file-input" multiple hidden />
+          </div>
+          <div class="folder-scope-bar">
+            <button type="button" id="scope-all-btn" class="scope-chip active">Main Folder</button>
+            <button type="button" id="scope-chat-btn" class="scope-chip">This Chat</button>
+          </div>
+          <div class="file-tree" id="file-tree"></div>
+        </div>
+      </aside>
+
+      <!-- Chat Conversation Column -->
+      <div class="chat-main">
+        <div class="chat-header">
+          <button type="button" id="toggle-sidebar-btn" class="icon-btn" title="Toggle chats &amp; workspace folder" aria-label="Toggle Sidebar">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+          </button>
+
+          <div class="provider-bar">
+            <div class="provider-pills" id="pinned-providers" role="group" aria-label="Pinned AI Models"></div>
+            <button type="button" id="more-models-btn" class="mini-btn" popovertarget="models-popover" title="All models, Duck.ai, Saved BYO configs &amp; Pinning">
+              Models ▾
+            </button>
+          </div>
+
+          <div id="models-popover" popover class="glass-popover models-popover">
+            <div class="popover-section">
+              <h4>Built-In Models (Pin up to 3)</h4>
+              <ul id="builtin-models-list" class="pop-list"></ul>
+            </div>
+            <div class="popover-section">
+              <div class="pop-head-row">
+                <h4>Saved BYO Chatbots</h4>
+                <button type="button" id="new-byo-profile-btn" class="mini-btn accent">+ New BYO</button>
+              </div>
+              <ul id="byo-profiles-list" class="pop-list"></ul>
+            </div>
+          </div>
+
+          <div class="chat-header-right">
+            <span class="anon-badge" id="anon-status-badge" title="Session status">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              <span id="anon-badge-text">Anonymized</span>
+            </span>
+            <button type="button" id="provider-new-chat-btn" class="mini-btn" title="Start a fresh chat inside this AI provider">New AI Chat</button>
+            <button type="button" id="inspect-provider-btn" class="mini-btn" title="Show/inspect live hidden provider tab">Inspect</button>
+            <button type="button" id="reset-anon-btn" class="mini-btn" title="Clear session &amp; rotate ID">Rotate ID</button>
+          </div>
+        </div>
+
+        <!-- BYO Configuration Strip -->
+        <div class="byo-strip" id="byo-strip" hidden>
+          <div class="byo-info">
+            <span class="byo-title">Bring Your Own Chatbot (Headless Scramjet)</span>
+            <span class="byo-meta" id="byo-meta-text">Not configured yet — open your chatbot in Browser mode and pick Input &amp; Output areas.</span>
+          </div>
+          <div class="byo-actions">
+            <button type="button" id="byo-open-picker-btn" class="mini-btn accent">Setup in Browser</button>
+            <button type="button" id="byo-config-modal-btn" class="mini-btn" command="show-modal" commandfor="byo-dialog">Edit Selectors</button>
+          </div>
+        </div>
+
+        <!-- Auth Prompt Banner -->
+        <div class="auth-banner" id="auth-banner" hidden>
+          <div class="auth-banner-text">
+            <strong>Session Sign-In Needed:</strong>
+            <span id="auth-banner-reason">Your chatbot session was signed out.</span>
+          </div>
+          <div class="auth-banner-actions">
+            <button type="button" id="auth-resignin-btn" class="mini-btn accent">Re-Sign In</button>
+            <button type="button" id="auth-dismiss-btn" class="mini-btn">Dismiss</button>
+          </div>
+        </div>
+
+        <!-- Live Mission Goal Box -->
+        <section class="goal-box" id="goal-box" aria-label="Agent Goals" hidden>
+          <div class="goal-box-head">
+            <div class="goal-box-title-wrap">
+              <span class="goal-spark" aria-hidden="true">✦</span>
+              <strong id="goal-box-title">Active Mission</strong>
+              <span class="goal-counter" id="goal-box-counter">0 / 0</span>
+            </div>
+            <div class="goal-box-controls">
+              <button type="button" id="goal-toggle-btn" class="mini-btn">Collapse</button>
+              <button type="button" id="goal-clear-btn" class="mini-btn">Clear</button>
+            </div>
+          </div>
+          <div class="goal-progress-track">
+            <div class="goal-progress-fill" id="goal-progress-fill" style="width: 0%"></div>
+          </div>
+          <ul class="goal-list" id="goal-list"></ul>
+        </section>
+
+        <!-- Messages Viewport -->
+        <div class="messages-scroll" id="messages-scroll">
+          <div class="messages-inner" id="messages-list"></div>
+        </div>
+
+        <!-- Tool Status & Composer -->
+        <div class="composer-wrap">
+          <div class="tool-bar">
+            <label class="tool-chip">
+              <input type="checkbox" id="tool-files-chk" checked />
+              <span>Workspace Files</span>
+            </label>
+            <label class="tool-chip">
+              <input type="checkbox" id="tool-python-chk" checked />
+              <span>Python (Pyodide)</span>
+            </label>
+            <label class="tool-chip">
+              <input type="checkbox" id="tool-ddg-chk" checked />
+              <span>DDG Search</span>
+            </label>
+            <label class="tool-chip">
+              <input type="checkbox" id="tool-subagent-chk" checked />
+              <span>Subagents</span>
+            </label>
+            <label class="tool-chip" id="tool-browser-label" title="Full mouse/keyboard/DOM control in Agentic Split mode">
+              <input type="checkbox" id="tool-browser-chk" checked />
+              <span id="tool-browser-text">Browser Control</span>
+            </label>
+            <label class="tool-chip" title="Instruct agent to keep running autonomously until all goals are finished">
+              <input type="checkbox" id="tool-persistent-chk" checked />
+              <span>Run Until Done</span>
+            </label>
+            <span class="chat-folder-pill" id="active-chat-folder-pill" title="Current chat folder &amp; storage isolation">
+              <span id="active-chat-privacy-badge" class="privacy-badge">Persistent</span>
+              📁 <code id="active-chat-folder-name">chat-1</code>
+            </span>
+          </div>
+
+          <form class="composer-form" id="composer-form">
+            <textarea
+              id="chat-input"
+              rows="1"
+              placeholder="Give a goal, ask anything, or run /py, /search, /write, /ls, /open..."
+              aria-label="Message AI"
+            ></textarea>
+            <button type="button" id="stop-agent-btn" class="stop-btn" hidden title="Stop active agent run">Stop</button>
+            <button type="submit" id="send-chat-btn" class="send-btn" aria-label="Send message">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z"/></svg>
+            </button>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- RESIZE SPLITTER (Agentic Split-Screen) -->
+    <div
+      class="split-resizer"
+      id="split-resizer"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize Chat and Browser panes"
+      aria-valuenow="46"
+      tabindex="0"
+    >
+      <div class="resizer-grip"></div>
+    </div>
+
+    <!-- BROWSER PANEL (Scramjet) -->
+    <section class="pane browser-pane" id="browser-pane" aria-label="Scramjet Proxy Browser">
+      <!-- Tab Strip -->
+      <div class="browser-tabs-bar">
+        <div class="tabs-scroll" id="browser-tabs-list"></div>
+        <button type="button" id="new-tab-btn" class="icon-btn" title="New Tab" aria-label="Open new browser tab">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
+      </div>
+
+      <!-- Navigation Toolbar -->
+      <div class="browser-toolbar">
+        <div class="nav-buttons">
+          <button type="button" id="nav-back-btn" class="icon-btn" title="Back" aria-label="Back">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 18l-6-6 6-6"/></svg>
+          </button>
+          <button type="button" id="nav-fwd-btn" class="icon-btn" title="Forward" aria-label="Forward">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18l6-6-6-6"/></svg>
+          </button>
+          <button type="button" id="nav-reload-btn" class="icon-btn" title="Reload" aria-label="Reload">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 4v6h-6M1 20v-6h6"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+          </button>
+          <button type="button" id="nav-home-btn" class="icon-btn" title="Home" aria-label="Home">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 10.5L12 3l9 7.5V21a1 1 0 0 1-1 1h-5v7H9v7H4a1 1 0 0 1-1-1z"/></svg>
+          </button>
+        </div>
+
+        <form class="omnibox" id="omnibox-form">
+          <span class="omni-shield" id="omni-shield" title="Proxied via Scramjet + Epoxy/Wisp">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          </span>
+          <input
+            type="text"
+            id="omnibox-input"
+            placeholder="Search DuckDuckGo or enter URL (e.g. https://chatgpt.com)..."
+            autocomplete="off"
+            spellcheck="false"
+            aria-label="Address and search bar"
+          />
+          <button type="button" id="bookmark-star-btn" class="icon-btn small" title="Bookmark this page" aria-label="Bookmark page">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+          </button>
+        </form>
+
+        <div class="browser-extras">
+          <button type="button" id="byo-bar-toggle-btn" class="mini-btn accent" title="Define BYO Chatbot Input &amp; Output areas on this page">
+            Link Chatbot
+          </button>
+          <button type="button" id="toggle-bookmarks-bar-btn" class="icon-btn" title="Toggle Bookmarks Bar" aria-label="Toggle Bookmarks Bar">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 12h10M4 18h14"/></svg>
+          </button>
+          <button type="button" popovertarget="bookmarks-popover" class="icon-btn" title="Bookmarks &amp; History" aria-label="Bookmarks and History">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Bookmarks Bar -->
+      <div class="bookmarks-bar" id="bookmarks-bar">
+        <div class="bookmarks-bar-scroll" id="bookmarks-bar-list"></div>
+        <button type="button" id="add-bookmark-quick-btn" class="mini-btn" title="Bookmark current tab">+ Bookmark</button>
+      </div>
+
+      <!-- BYO Element Picker Floating Bar -->
+      <div class="byo-picker-bar" id="byo-picker-bar" hidden>
+        <span class="picker-hint" id="picker-hint-text">Navigate to your chatbot, then define its areas:</span>
+        <div class="picker-buttons">
+          <button type="button" class="pick-btn pick-input" data-pick-role="input">
+            1. Define Input Area <span class="pick-state" id="pick-input-state"></span>
+          </button>
+          <button type="button" class="pick-btn pick-output" data-pick-role="output">
+            2. Define Output Area <span class="pick-state" id="pick-output-state"></span>
+          </button>
+          <button type="button" class="pick-btn pick-send" data-pick-role="send">
+            3. Send Button (Opt) <span class="pick-state" id="pick-send-state"></span>
+          </button>
+          <button type="button" class="pick-btn pick-newchat" data-pick-role="newChat">
+            4. New Chat Btn (Opt) <span class="pick-state" id="pick-newchat-state"></span>
+          </button>
+          <button type="button" id="byo-use-chat-btn" class="mini-btn accent">Save &amp; Use</button>
+          <button type="button" id="byo-close-bar-btn" class="mini-btn">Done</button>
+        </div>
+      </div>
+
+      <!-- Inspecting Hidden Provider Banner -->
+      <div class="inspect-banner" id="inspect-banner" hidden>
+        <span>👁 Inspecting live provider tab (<strong id="inspect-provider-name">provider</strong>) — sign in or check state, then hide when ready.</span>
+        <button type="button" id="hide-inspect-btn" class="mini-btn accent">Done / Hide Tab</button>
+      </div>
+
+      <!-- Bookmarks & History Popover -->
+      <div id="bookmarks-popover" popover class="glass-popover">
+        <div class="popover-section">
+          <h4>Bookmarks</h4>
+          <ul id="bookmarks-list" class="pop-list"></ul>
+        </div>
+        <div class="popover-section">
+          <h4>Recent History</h4>
+          <ul id="history-list" class="pop-list"></ul>
+        </div>
+      </div>
+
+      <!-- Browser Viewport Stage: Home NTP + Scramjet Host Iframe -->
+      <div class="browser-viewport" id="browser-viewport">
+        <iframe
+          id="scramjet-host-frame"
+          title="Scramjet Proxy Engine"
+          allow="clipboard-read; clipboard-write"
+        ></iframe>
+
+        <!-- Sleek Browser Home Page -->
+        <div class="home-page" id="browser-home">
+          <div class="home-glow" aria-hidden="true"></div>
+          <div class="home-card">
+            <div class="home-badge">Scramjet v2 + Epoxy Wisp</div>
+            <h1>Browse &amp; Orchestrate Freely</h1>
+            <p>Full proxy isolation with persistent logins, AI mouse/keyboard control, Python WASM, and headless DuckDuckGo search.</p>
+            <form class="home-search-form" id="home-search-form">
+              <input type="text" id="home-search-input" placeholder="Search with DuckDuckGo or paste any URL..." autocomplete="off" />
+              <button type="submit" class="primary-btn">Go</button>
+            </form>
+            <div class="quick-links" id="quick-links"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Settings & Render / GAS Deployment Modal -->
+  <dialog id="settings-dialog" closedby="any" aria-labelledby="settings-title">
+    <div class="dialog-head">
+      <h1 id="settings-title">Backend, Scramjet &amp; Google Script Settings</h1>
+      <button type="button" class="icon-btn" command="close" commandfor="settings-dialog" aria-label="Close">✕</button>
+    </div>
+    <div class="dialog-body">
+      <label class="field">
+        <span>OnRender / Localhost Backend URL</span>
+        <input type="url" id="setting-backend-url" placeholder="https://your-app.onrender.com" />
+        <small>When running inside Google Apps Script, enter your deployed OnRender URL. Locally, leave as <code>http://localhost:3000</code>.</small>
+      </label>
+      <div class="setting-row">
+        <button type="button" id="test-backend-btn" class="primary-btn">Test Connection</button>
+        <span id="backend-test-result" class="muted-note"></span>
+      </div>
+      <hr class="sep" />
+      <div class="field">
+        <span>Google Apps Script Embedding</span>
+        <small>Paste <code>gas/Code.gs</code> and <code>gas/Index.html</code> into script.google.com, deploy as a Web App, and set your OnRender URL above. All Scramjet ServiceWorker + Wisp traffic routes through your Render backend.</small>
+      </div>
+    </div>
+    <form method="dialog" class="dialog-foot">
+      <button value="cancel">Cancel</button>
+      <button type="button" id="save-settings-btn" class="primary-btn">Save &amp; Reconnect</button>
+    </form>
+  </dialog>
+
+  <!-- BYO Selectors Editor Modal -->
+  <dialog id="byo-dialog" closedby="any" aria-labelledby="byo-title">
+    <div class="dialog-head">
+      <h1 id="byo-title">Bring Your Own Chatbot Configuration</h1>
+      <button type="button" class="icon-btn" command="close" commandfor="byo-dialog" aria-label="Close">✕</button>
+    </div>
+    <div class="dialog-body">
+      <label class="field">
+        <span>Configuration Name</span>
+        <input type="text" id="byo-name-input" placeholder="My Chatbot (e.g. ChatGPT / Claude)" />
+      </label>
+      <label class="field">
+        <span>Chatbot URL</span>
+        <input type="url" id="byo-url-input" placeholder="https://chatgpt.com" />
+      </label>
+      <label class="field">
+        <span>Text Input Area Selector</span>
+        <input type="text" id="byo-input-sel" placeholder="textarea, #prompt-textarea, [contenteditable='true']" />
+      </label>
+      <label class="field">
+        <span>Text Output Area Selector</span>
+        <input type="text" id="byo-output-sel" placeholder=".markdown, [data-message-author-role='assistant']" />
+      </label>
+      <label class="field">
+        <span>Send Button Selector (optional — Enter is used if blank)</span>
+        <input type="text" id="byo-send-sel" placeholder="button[data-testid='send-button']" />
+      </label>
+      <label class="field">
+        <span>New Chat Button Selector (optional)</span>
+        <input type="text" id="byo-newchat-sel" placeholder="a[href='/'], button[aria-label*='New chat' i]" />
+      </label>
+    </div>
+    <form method="dialog" class="dialog-foot">
+      <button value="cancel">Cancel</button>
+      <button type="button" id="save-byo-btn" class="primary-btn">Save Configuration</button>
+    </form>
+  </dialog>
+
+  <!-- File Viewer / Editor Modal -->
+  <dialog id="file-dialog" closedby="any" aria-labelledby="file-dialog-title">
+    <div class="dialog-head">
+      <h1 id="file-dialog-title">Edit File</h1>
+      <button type="button" class="icon-btn" command="close" commandfor="file-dialog" aria-label="Close">✕</button>
+    </div>
+    <div class="dialog-body">
+      <label class="field">
+        <span>Path (inside Workspace)</span>
+        <input type="text" id="file-dialog-path" readonly />
+      </label>
+      <label class="field">
+        <span>Contents</span>
+        <textarea id="file-dialog-content" rows="12" class="mono-area"></textarea>
+      </label>
+      <pre id="file-python-output" class="py-inline-out" hidden></pre>
+    </div>
+    <form method="dialog" class="dialog-foot">
+      <button type="button" id="file-run-py-btn" class="mini-btn accent" hidden>Run Python</button>
+      <button type="button" id="file-download-btn">Download</button>
+      <button type="button" id="file-delete-btn" class="danger-btn">Delete</button>
+      <button value="cancel">Close</button>
+      <button type="button" id="file-save-btn" class="primary-btn">Save File</button>
+    </form>
+  </dialog>
+
+  <div id="toast-region" class="toast-region" aria-live="polite"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
